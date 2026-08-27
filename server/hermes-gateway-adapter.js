@@ -237,6 +237,67 @@ const agentRegistry = new Map([
 const activeSendEventFns = new Set();
 
 // ---------------------------------------------------------------------------
+// Disk persistence for agent registry (sub-agents survive restarts)
+// ---------------------------------------------------------------------------
+
+const REGISTRY_FILE = path.join(HOME, ".hermes", "clawd3d-agents.json");
+
+function loadAgentRegistryFromDisk() {
+  try {
+    if (fs.existsSync(REGISTRY_FILE)) {
+      const raw = fs.readFileSync(REGISTRY_FILE, "utf8");
+      const data = JSON.parse(raw);
+      if (Array.isArray(data.agents)) {
+        let restored = 0;
+        for (const agent of data.agents) {
+          if (!agent || typeof agent.id !== "string" || agent.id === AGENT_ID) continue;
+          agentRegistry.set(agent.id, {
+            id: agent.id,
+            name: typeof agent.name === "string" ? agent.name : agent.id,
+            workspace: typeof agent.workspace === "string" ? agent.workspace : `${HOME}/.hermes/workspace-${agent.id}`,
+            role: typeof agent.role === "string" ? agent.role : "",
+            systemPrompt: typeof agent.systemPrompt === "string" ? agent.systemPrompt : `You are ${agent.name || agent.id}.`,
+            settings: {
+              wipe: false,
+              continuity: agent.settings?.continuity !== false,
+              model: (agent.settings && typeof agent.settings.model === "string") ? agent.settings.model : HERMES_MODEL,
+            },
+          });
+          restored++;
+        }
+        if (restored > 0) {
+          console.log(`[hermes-adapter] Restored ${restored} sub-agent(s) from registry.`);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[hermes-adapter] Could not load agent registry:", sanitizeErrorMessage(err));
+  }
+}
+
+function saveAgentRegistryToDisk() {
+  try {
+    const agents = [];
+    for (const agent of agentRegistry.values()) {
+      // Never persist the default orchestrator agent — it is seeded in code.
+      if (agent.id === AGENT_ID) continue;
+      agents.push({
+        id: agent.id,
+        name: agent.name,
+        workspace: agent.workspace,
+        role: agent.role,
+        systemPrompt: agent.systemPrompt,
+        settings: agent.settings,
+      });
+    }
+    fs.mkdirSync(path.dirname(REGISTRY_FILE), { recursive: true });
+    fs.writeFileSync(REGISTRY_FILE, JSON.stringify({ agents }, null, 2), "utf8");
+  } catch (err) {
+    console.warn("[hermes-adapter] Could not save agent registry:", sanitizeErrorMessage(err));
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Disk persistence for conversation history
 // ---------------------------------------------------------------------------
 
@@ -582,6 +643,7 @@ async function execSpawnAgent(args) {
     id: newId, name, workspace: `${HOME}/.hermes/workspace-${slug}`,
     role, systemPrompt, settings: { wipe, continuity, model, boundaries },
   });
+  saveAgentRegistryToDisk();
 
   console.log(`[hermes-adapter] Spawned agent: ${name} (${newId})`);
 
@@ -708,6 +770,7 @@ function execDismissAgent(args) {
   if (!agent) return JSON.stringify({ ok: false, error: `Agent ${targetId} not found` });
   agentRegistry.delete(targetId);
   clearHistory(`agent:${targetId}:${MAIN_KEY}`);
+  saveAgentRegistryToDisk();
   console.log(`[hermes-adapter] Dismissed agent: ${agent.name} (${targetId})`);
   return JSON.stringify({ ok: true, dismissed: targetId });
 }
@@ -848,9 +911,12 @@ async function handleMethod(method, params, id, sendEvent) {
         ? p.workspace : `${HOME}/.hermes/workspace-${slug}`;
       agentRegistry.set(newId, {
         id: newId, name: agentName, workspace,
-        role: "", systemPrompt: `You are ${agentName}.`,
+        role: (typeof p.role === "string" && p.role.trim()) ? p.role.trim() : "",
+        systemPrompt: (typeof p.systemPrompt === "string" && p.systemPrompt.trim())
+          ? p.systemPrompt.trim() : `You are ${agentName}.`,
         settings: { wipe: false, continuity: true, model: HERMES_MODEL },
       });
+      saveAgentRegistryToDisk();
       return resOk(id, { agentId: newId, name: agentName, workspace });
     }
 
@@ -859,6 +925,7 @@ async function handleMethod(method, params, id, sendEvent) {
       if (delId && delId !== AGENT_ID) {
         agentRegistry.delete(delId);
         clearHistory(`agent:${delId}:${MAIN_KEY}`);
+        saveAgentRegistryToDisk();
       }
       return resOk(id, { ok: true, removedBindings: 0 });
     }
@@ -870,6 +937,7 @@ async function handleMethod(method, params, id, sendEvent) {
         if (typeof p.name === "string" && p.name.trim()) existing.name = p.name.trim();
         if (typeof p.workspace === "string" && p.workspace.trim()) existing.workspace = p.workspace.trim();
         if (typeof p.role === "string") existing.role = p.role.trim();
+        saveAgentRegistryToDisk();
       }
       return resOk(id, { ok: true, removedBindings: 0 });
     }
@@ -1105,6 +1173,14 @@ async function handleMethod(method, params, id, sendEvent) {
     case "tasks.list":
       return resOk(id, { tasks: [] });
 
+    // --- Usage / billing (stub — Hermes API does not expose these yet) ------
+
+    case "sessions.usage":
+      return resOk(id, { usage: { sessions: [] } });
+
+    case "usage.cost":
+      return resOk(id, { cost: { total: 0, currency: "USD" } });
+
     // --- Cron jobs ----------------------------------------------------------
 
     case "cron.list": {
@@ -1257,7 +1333,7 @@ function startAdapter() {
     });
   });
 
-  httpServer.listen(ADAPTER_PORT, "127.0.0.1", () => {
+  httpServer.listen(ADAPTER_PORT, process.env.ADAPTER_HOST || "0.0.0.0", () => {
     console.log(`\n[hermes-adapter] ✓ Listening on ws://localhost:${ADAPTER_PORT}`);
     console.log(`[hermes-adapter] ✓ Forwarding to Hermes API at ${HERMES_API_URL}`);
     console.log(`[hermes-adapter] ✓ Model: ${HERMES_MODEL}`);
@@ -1276,4 +1352,5 @@ function startAdapter() {
 }
 
 loadHistoryFromDisk();
+loadAgentRegistryFromDisk();
 startAdapter();
